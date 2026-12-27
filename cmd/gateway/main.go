@@ -1,4 +1,3 @@
-
 package main
 
 import (
@@ -9,8 +8,8 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
+	"github.com/SyedUmar95/inference-mesh/internal/config"
 	"github.com/SyedUmar95/inference-mesh/internal/httpapi"
 )
 
@@ -18,11 +17,17 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
 
+	cfg, err := config.Load()
+	if err != nil {
+		slog.Error("configuration error", "error", err)
+		os.Exit(1)
+	}
+
 	server := &http.Server{
-		Addr:              ":8080",
+		Addr:              ":" + cfg.HTTPPort,
 		Handler:           httpapi.NewServer(logger),
-		ReadHeaderTimeout: 5 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
+		IdleTimeout:       cfg.IdleTimeout,
 	}
 
 	ctx, stop := signal.NotifyContext(
@@ -45,7 +50,8 @@ func main() {
 	<-ctx.Done()
 
 	shutdownCtx, cancel := context.WithTimeout(
-		context.Background(), 10*time.Second,
+		context.Background(),
+		cfg.ShutdownTimeout,
 	)
 	defer cancel()
 
