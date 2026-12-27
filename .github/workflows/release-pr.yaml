@@ -1,0 +1,58 @@
+
+name: Create Release PR
+
+on:
+  push:
+    branches:
+      - dev
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: release-pr
+  cancel-in-progress: false
+
+jobs:
+  create-release-pr:
+    name: Promote dev to main
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Create or update release PR
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PR_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          pr_number=$(gh pr list \
+            --repo "$GH_REPO" \
+            --base main \
+            --head dev \
+            --state open \
+            --json number \
+            --jq '.[0].number // empty')
+
+          if [ -z "$pr_number" ]; then
+            gh pr create \
+              --repo "$GH_REPO" \
+              --base main \
+              --head dev \
+              --title "release: promote dev to main" \
+              --body "## Release promotion
+
+              This PR promotes the validated integration branch \`dev\` into \`main\`.
+
+              ### Review checklist
+              - [ ] CI checks pass
+              - [ ] Container build and security scan pass
+              - [ ] Release notes reviewed
+              - [ ] No unintended changes included
+
+              Merge only after review and successful validation."
+          else
+            echo "Release PR #$pr_number already exists."
+            echo "New commits on dev are automatically included."
+          fi
