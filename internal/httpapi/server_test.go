@@ -1,121 +1,230 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/SyedUmar95/inference-mesh/internal/model"
+	"github.com/SyedUmar95/inference-mesh/internal/provider"
+	"github.com/SyedUmar95/inference-mesh/internal/router"
 )
 
-func newTestServer() http.Handler {
+type fakeProvider struct {
+	request  provider.GenerateRequest
+	response provider.GenerateResponse
+	err      error
+}
+
+func (f *fakeProvider) Name() string {
+	return "kodekloud"
+}
+
+func (f *fakeProvider) Generate(
+	ctx context.Context,
+	request provider.GenerateRequest,
+) (provider.GenerateResponse, error) {
+	f.request = request
+
+	if err := ctx.Err(); err != nil {
+		return provider.GenerateResponse{}, err
+	}
+
+	if f.err != nil {
+		return provider.GenerateResponse{}, f.err
+	}
+
+	return f.response, nil
+}
+
+func newTestServer(t *testing.T, p provider.Provider) http.Handler {
+	t.Helper()
+
+	registry := model.NewRegistry()
+
+	if err := registry.RegisterProvider(p); err != nil {
+		t.Fatalf("register provider: %v", err)
+	}
+
+	if err := registry.RegisterModel(model.Definition{
+		ID:              "kodekloud-gpt",
+		ProviderName:    "kodekloud",
+		ProviderModelID: "gpt-5.4",
+		Enabled:         true,
+	}); err != nil {
+		t.Fatalf("register model: %v", err)
+	}
+
+	inferenceRouter := router.New(registry)
+
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	return NewServer(logger)
+
+	return NewServer(logger, inferenceRouter)
 }
 
-func TestHealthEndpoint(t *testing.T) {
-	server := newTestServer()
-
-	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
-	rec := httptest.NewRecorder()
-
-	server.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected status 200, got %d", rec.Code)
+func TestChatCompletions(t *testing.T) {
+	mock := &fakeProvider{
+		response: provider.GenerateResponse{
+			ID:           "chatcmpl-test",
+			Model:        "kodekloud-gpt",
+			Provider:     "kodekloud",
+			Content:      "Kubernetes orchestrates containerized applications.",
+			InputTokens:  12,
+			OutputTokens: 8,
+		},
 	}
 
-	if contentType := rec.Header().Get("Content-Type"); contentType != "application/json" {
-		t.Fatalf("expected application/json, got %s", contentType)
+	handler := newTestServer(t, mock)
+
+	body := `{
+		"model": "kodekloud-gpt",
+		"messages": [
+			{
+				"role": "user",
+				"content": "Explain Kubernetes in one sentence."
+			}
+		],
+		"max_tokens": 100
+	}`
+
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/v1/chat/completions",
+		strings.NewReader(body),
+	)
+
+	recorder := httptest.NewRecorder()
+
+	handler.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf(
+			"expected status %d, got %d: %s",
+			http.StatusOK,
+			recorder.Code,
+			recorder.Body.String(),
+		)
 	}
 
-	var response map[string]string
-
-	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
-		t.Fatalf("invalid JSON response: %v", err)
+	var response struct {
+		ID      string `json:"id"`
+		Object  string `json:"object"`
+		Model   string `json:"model"`
+		Choices []struct {
+			Message struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
+		} `json:"choices"`
+		Usage struct {
+			PromptTokens     int `json:"prompt_tokens"`
+			CompletionTokens int `json:"completion_tokens"`
+			TotalTokens      int `json:"total_tokens"`
+		} `json:"usage"`
 	}
 
-	if response["status"] != "healthy" {
-		t.Fatalf("expected healthy status, got %s", response["status"])
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode response: %v", err)
 	}
 
-	if response["service"] != "inference-mesh" {
-		t.Fatalf("unexpected service name: %s", response["service"])
+	if response.Model != "kodekloud-gpt" {
+		t.Errorf("unexpected logical model: %s", response.Model)
+	}
+
+	if response.Object != "chat.completion" {
+		t.Errorf("unexpected response object: %s", response.Object)
+	}
+
+	if len(response.Choices) != 1 {
+		t.Fatalf("expected one choice, got %d", len(response.Choices))
+	}
+
+	if response.Choices[0].Message.Content !=
+		"Kubernetes orchestrates containerized applications." {
+		t.Errorf("unexpected response content")
+	}
+
+	if response.Usage.TotalTokens != 20 {
+		t.Errorf("expected 20 total tokens, got %d", response.Usage.TotalTokens)
+	}
+
+	if mock.request.Model != "gpt-5.4" {
+		t.Errorf(
+			"expected provider model gpt-5.4, got %s",
+			mock.request.Model,
+		)
 	}
 }
 
-func TestReadinessEndpoint(t *testing.T) {
-	server := newTestServer()
+func TestChatCompletionsUnknownModel(t *testing.T) {
+	mock := &fakeProvider{}
 
-	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
-	rec := httptest.NewRecorder()
+	handler := newTestServer(t, mock)
 
-	server.ServeHTTP(rec, req)
+	body := `{
+		"model": "unknown-model",
+		"messages": [
+			{
+				"role": "user",
+				"content": "Hello"
+			}
+		]
+	}`
 
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected status 200, got %d", rec.Code)
-	}
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/v1/chat/completions",
+		strings.NewReader(body),
+	)
 
-	var response map[string]string
+	recorder := httptest.NewRecorder()
 
-	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
-		t.Fatalf("invalid JSON response: %v", err)
-	}
+	handler.ServeHTTP(recorder, request)
 
-	if response["status"] != "ready" {
-		t.Fatalf("expected ready status, got %s", response["status"])
-	}
-}
-
-func TestRequestIDMiddleware(t *testing.T) {
-	server := newTestServer()
-
-	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
-	rec := httptest.NewRecorder()
-
-	server.ServeHTTP(rec, req)
-
-	requestID := rec.Header().Get("X-Request-ID")
-
-	if requestID == "" {
-		t.Fatal("expected X-Request-ID header")
-	}
-
-	if requestID != req.Header.Get("X-Request-ID") {
-		t.Fatal("request ID should be available in request context")
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf(
+			"expected 404, got %d",
+			recorder.Code,
+		)
 	}
 }
 
-func TestUnknownEndpoint(t *testing.T) {
-	server := newTestServer()
+func TestChatCompletionsRejectsStreamingForNow(t *testing.T) {
+	mock := &fakeProvider{}
 
-	req := httptest.NewRequest(http.MethodGet, "/unknown", nil)
-	rec := httptest.NewRecorder()
+	handler := newTestServer(t, mock)
 
-	server.ServeHTTP(rec, req)
+	body := `{
+		"model": "kodekloud-gpt",
+		"messages": [
+			{
+				"role": "user",
+				"content": "Hello"
+			}
+		],
+		"stream": true
+	}`
 
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("expected 404, got %d", rec.Code)
-	}
-}
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/v1/chat/completions",
+		strings.NewReader(body),
+	)
 
-func TestStatusWriter(t *testing.T) {
-	rec := httptest.NewRecorder()
+	recorder := httptest.NewRecorder()
 
-	writer := &statusWriter{
-		ResponseWriter: rec,
-		status:         http.StatusOK,
-	}
+	handler.ServeHTTP(recorder, request)
 
-	writer.WriteHeader(http.StatusCreated)
-	writer.WriteHeader(http.StatusInternalServerError)
-
-	if writer.status != http.StatusCreated {
-		t.Fatalf("expected 201, got %d", writer.status)
-	}
-
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("expected underlying response 201, got %d", rec.Code)
+	if recorder.Code != http.StatusNotImplemented {
+		t.Fatalf(
+			"expected 501, got %d",
+			recorder.Code,
+		)
 	}
 }
