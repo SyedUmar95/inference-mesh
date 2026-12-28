@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/SyedUmar95/inference-mesh/internal/model"
 	"github.com/SyedUmar95/inference-mesh/internal/provider"
@@ -92,7 +93,7 @@ func newTestServer(t *testing.T, p provider.Provider) http.Handler {
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	return NewServer(logger, inferenceRouter)
+	return NewServer(logger, inferenceRouter, time.Minute)
 }
 
 func TestChatCompletions(t *testing.T) {

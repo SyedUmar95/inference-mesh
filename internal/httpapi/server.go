@@ -17,17 +17,20 @@ import (
 )
 
 type Server struct {
-	logger          *slog.Logger
-	inferenceRouter *router.Router
+	logger           *slog.Logger
+	inferenceRouter  *router.Router
+	inferenceTimeout time.Duration
 }
 
 func NewServer(
 	logger *slog.Logger,
 	inferenceRouter *router.Router,
+	inferenceTimeout time.Duration,
 ) http.Handler {
 	s := &Server{
-		logger:          logger,
-		inferenceRouter: inferenceRouter,
+		logger:           logger,
+		inferenceRouter:  inferenceRouter,
+		inferenceTimeout: inferenceTimeout,
 	}
 
 	mux := http.NewServeMux()
@@ -178,15 +181,26 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	inferenceCtx, cancel := context.WithTimeout(
+		r.Context(),
+		s.inferenceTimeout,
+	)
+	defer cancel()
+
 	if request.Stream {
-		s.streamChatCompletions(w, r, generateRequestFromChatRequest(request))
+		s.streamChatCompletions(
+			w,
+			r,
+			inferenceCtx,
+			generateRequestFromChatRequest(request),
+		)
 		return
 	}
 
 	generateRequest := generateRequestFromChatRequest(request)
 
 	result, err := s.inferenceRouter.Generate(
-		r.Context(),
+		inferenceCtx,
 		generateRequest,
 	)
 	if err != nil {
@@ -448,6 +462,7 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
 func (s *Server) streamChatCompletions(
 	w http.ResponseWriter,
 	r *http.Request,
+	inferenceCtx context.Context,
 	request provider.GenerateRequest,
 ) {
 	flusher, ok := w.(http.Flusher)
@@ -502,10 +517,10 @@ func (s *Server) streamChatCompletions(
 
 	// Send the assistant role with the first content chunk.
 	err := s.inferenceRouter.Stream(
-		r.Context(),
+		inferenceCtx,
 		request,
 		func(content provider.StreamChunk) error {
-			if err := r.Context().Err(); err != nil {
+			if err := inferenceCtx.Err(); err != nil {
 				return err
 			}
 

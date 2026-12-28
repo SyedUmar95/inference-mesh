@@ -57,8 +57,12 @@ func main() {
 	inferenceRouter := router.New(registry)
 
 	server := &http.Server{
-		Addr:              ":" + cfg.HTTPPort,
-		Handler:           httpapi.NewServer(logger, inferenceRouter),
+		Addr: ":" + cfg.HTTPPort,
+		Handler: httpapi.NewServer(
+			logger,
+			inferenceRouter,
+			cfg.InferenceTimeout,
+		),
 		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
 		IdleTimeout:       cfg.IdleTimeout,
 	}
