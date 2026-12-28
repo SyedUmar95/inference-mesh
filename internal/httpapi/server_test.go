@@ -188,6 +188,7 @@ func TestChatCompletions(t *testing.T) {
 			mock.request.Model,
 		)
 	}
+}
 
 func TestChatCompletionsUnknownModel(t *testing.T) {
 	mock := &fakeProvider{}
@@ -352,7 +353,6 @@ func TestMapInferenceError(t *testing.T) {
 			wantCode:   "provider_rate_limited",
 		},
 	}
-}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
