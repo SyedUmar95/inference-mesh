@@ -71,7 +71,60 @@ func (f *fakeProvider) Stream(
 	return f.streamErr
 }
 
+type blockingProvider struct {
+	started    chan struct{}
+	result     chan error
+	firstChunk bool
+}
+
+func (p *blockingProvider) Name() string {
+	return "kodekloud"
+}
+
+func (p *blockingProvider) Generate(
+	ctx context.Context,
+	request provider.GenerateRequest,
+) (provider.GenerateResponse, error) {
+	close(p.started)
+
+	<-ctx.Done()
+	p.result <- ctx.Err()
+
+	return provider.GenerateResponse{}, ctx.Err()
+}
+
+func (p *blockingProvider) Stream(
+	ctx context.Context,
+	request provider.GenerateRequest,
+	handler provider.StreamHandler,
+) error {
+	close(p.started)
+
+	if p.firstChunk {
+		if err := handler(provider.StreamChunk{
+			Content: "first chunk",
+		}); err != nil {
+			p.result <- err
+			return err
+		}
+	}
+
+	<-ctx.Done()
+	p.result <- ctx.Err()
+
+	return ctx.Err()
+}
+
 func newTestServer(t *testing.T, p provider.Provider) http.Handler {
+	t.Helper()
+	return newTestServerWithTimeout(t, p, time.Minute)
+}
+
+func newTestServerWithTimeout(
+	t *testing.T,
+	p provider.Provider,
+	timeout time.Duration,
+) http.Handler {
 	t.Helper()
 
 	registry := model.NewRegistry()
@@ -90,10 +143,203 @@ func newTestServer(t *testing.T, p provider.Provider) http.Handler {
 	}
 
 	inferenceRouter := router.New(registry)
-
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	return NewServer(logger, inferenceRouter, time.Minute)
+	return NewServer(logger, inferenceRouter, timeout)
+}
+
+func TestChatCompletionsInferenceTimeout(t *testing.T) {
+	mock := &blockingProvider{
+		started: make(chan struct{}),
+		result:  make(chan error, 1),
+	}
+
+	handler := newTestServerWithTimeout(
+		t,
+		mock,
+		50*time.Millisecond,
+	)
+
+	body := `{
+        "model": "kodekloud-gpt",
+        "messages": [
+            {
+                "role": "user",
+                "content": "Explain Kubernetes"
+            }
+        ]
+    }`
+
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/v1/chat/completions",
+		strings.NewReader(body),
+	)
+
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusGatewayTimeout {
+		t.Fatalf(
+			"expected 504, got %d: %s",
+			recorder.Code,
+			recorder.Body.String(),
+		)
+	}
+
+	if err := <-mock.result; err != context.DeadlineExceeded {
+		t.Fatalf("expected deadline exceeded, got %v", err)
+	}
+}
+
+func TestStreamingInferenceTimeoutBeforeFirstChunk(t *testing.T) {
+	mock := &blockingProvider{
+		started: make(chan struct{}),
+		result:  make(chan error, 1),
+	}
+
+	handler := newTestServerWithTimeout(
+		t,
+		mock,
+		50*time.Millisecond,
+	)
+
+	body := `{
+        "model": "kodekloud-gpt",
+        "messages": [
+            {
+                "role": "user",
+                "content": "Explain Kubernetes"
+            }
+        ],
+        "stream": true
+    }`
+
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/v1/chat/completions",
+		strings.NewReader(body),
+	)
+
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusGatewayTimeout {
+		t.Fatalf(
+			"expected 504, got %d: %s",
+			recorder.Code,
+			recorder.Body.String(),
+		)
+	}
+
+	if got := recorder.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("expected JSON content type, got %s", got)
+	}
+
+	if err := <-mock.result; err != context.DeadlineExceeded {
+		t.Fatalf("expected deadline exceeded, got %v", err)
+	}
+}
+
+func TestStreamingInferenceTimeoutAfterFirstChunk(t *testing.T) {
+	mock := &blockingProvider{
+		started:    make(chan struct{}),
+		result:     make(chan error, 1),
+		firstChunk: true,
+	}
+
+	handler := newTestServerWithTimeout(
+		t,
+		mock,
+		50*time.Millisecond,
+	)
+
+	body := `{
+        "model": "kodekloud-gpt",
+        "messages": [
+            {
+                "role": "user",
+                "content": "Explain Kubernetes"
+            }
+        ],
+        "stream": true
+    }`
+
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/v1/chat/completions",
+		strings.NewReader(body),
+	)
+
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("expected 200 after SSE started, got %d", recorder.Code)
+	}
+
+	responseBody := recorder.Body.String()
+
+	if !strings.Contains(responseBody, `"content":"first chunk"`) {
+		t.Fatal("expected first chunk in SSE response")
+	}
+
+	if !strings.Contains(responseBody, `"code":"provider_timeout"`) {
+		t.Fatalf("expected timeout SSE error, got: %s", responseBody)
+	}
+
+	if err := <-mock.result; err != context.DeadlineExceeded {
+		t.Fatalf("expected deadline exceeded, got %v", err)
+	}
+}
+
+func TestChatCompletionsClientCancellation(t *testing.T) {
+	mock := &blockingProvider{
+		started: make(chan struct{}),
+		result:  make(chan error, 1),
+	}
+
+	handler := newTestServerWithTimeout(
+		t,
+		mock,
+		time.Minute,
+	)
+
+	body := `{
+        "model": "kodekloud-gpt",
+        "messages": [
+            {
+                "role": "user",
+                "content": "Explain Kubernetes"
+            }
+        ]
+    }`
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/v1/chat/completions",
+		strings.NewReader(body),
+	).WithContext(ctx)
+
+	recorder := httptest.NewRecorder()
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		handler.ServeHTTP(recorder, request)
+	}()
+
+	<-mock.started
+	cancel()
+
+	<-done
+
+	if err := <-mock.result; err != context.Canceled {
+		t.Fatalf("expected context canceled, got %v", err)
+	}
 }
 
 func TestChatCompletions(t *testing.T) {
