@@ -1,27 +1,297 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/SyedUmar95/inference-mesh/internal/model"
+	"github.com/SyedUmar95/inference-mesh/internal/provider"
+	"github.com/SyedUmar95/inference-mesh/internal/router"
 )
 
 type Server struct {
-	logger *slog.Logger
+	logger          *slog.Logger
+	inferenceRouter *router.Router
 }
 
-func NewServer(logger *slog.Logger) http.Handler {
-	s := &Server{logger: logger}
+func NewServer(
+	logger *slog.Logger,
+	inferenceRouter *router.Router,
+) http.Handler {
+	s := &Server{
+		logger:          logger,
+		inferenceRouter: inferenceRouter,
+	}
 
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("GET /readyz", s.ready)
+	mux.HandleFunc("POST /v1/chat/completions", s.chatCompletions)
 
 	return s.requestID(s.logging(mux))
+}
+
+type chatCompletionRequest struct {
+	Model       string             `json:"model"`
+	Messages    []provider.Message `json:"messages"`
+	MaxTokens   int                `json:"max_tokens,omitempty"`
+	Temperature float64            `json:"temperature,omitempty"`
+	Stream      bool               `json:"stream,omitempty"`
+}
+
+type chatCompletionResponse struct {
+	ID      string `json:"id"`
+	Object  string `json:"object"`
+	Created int64  `json:"created"`
+	Model   string `json:"model"`
+	Choices []struct {
+		Index   int `json:"index"`
+		Message struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"message"`
+		FinishReason string `json:"finish_reason"`
+	} `json:"choices"`
+	Usage struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+		TotalTokens      int `json:"total_tokens"`
+	} `json:"usage"`
+}
+
+type apiError struct {
+	Error struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+		Code    string `json:"code"`
+	} `json:"error"`
+}
+
+func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+
+	var request chatCompletionRequest
+
+	decoder := json.NewDecoder(r.Body)
+
+	if err := decoder.Decode(&request); err != nil {
+		var maxBytesErr *http.MaxBytesError
+
+		if errors.As(err, &maxBytesErr) {
+			writeAPIError(
+				w,
+				http.StatusRequestEntityTooLarge,
+				"invalid_request_error",
+				"request_too_large",
+				"Request body exceeds the 1 MiB limit.",
+			)
+			return
+		}
+
+		writeAPIError(
+			w,
+			http.StatusBadRequest,
+			"invalid_request_error",
+			"invalid_json",
+			"Request body must contain valid JSON.",
+		)
+		return
+	}
+
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		writeAPIError(
+			w,
+			http.StatusBadRequest,
+			"invalid_request_error",
+			"invalid_json",
+			"Request body must contain exactly one JSON object.",
+		)
+		return
+	}
+
+	if err := validateChatRequest(request); err != nil {
+		writeAPIError(
+			w,
+			http.StatusBadRequest,
+			"invalid_request_error",
+			"invalid_request",
+			err.Error(),
+		)
+		return
+	}
+
+	if request.Stream {
+		writeAPIError(
+			w,
+			http.StatusNotImplemented,
+			"unsupported_operation",
+			"streaming_not_supported",
+			"Streaming is not supported yet.",
+		)
+		return
+	}
+
+	generateRequest := provider.GenerateRequest{
+		Model:       request.Model,
+		Messages:    request.Messages,
+		MaxTokens:   request.MaxTokens,
+		Temperature: request.Temperature,
+	}
+
+	result, err := s.inferenceRouter.Generate(
+		r.Context(),
+		generateRequest,
+	)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return
+		}
+
+		status, errorType, code, message := mapInferenceError(err)
+
+		s.logger.Error(
+			"inference request failed",
+			"request_id", r.Header.Get("X-Request-ID"),
+			"model", request.Model,
+			"status", status,
+			"internal_error", err.Error(),
+		)
+
+		writeAPIError(w, status, errorType, code, message)
+		return
+	}
+
+	response := chatCompletionResponse{
+		ID:      result.ID,
+		Object:  "chat.completion",
+		Created: time.Now().Unix(),
+		Model:   result.Model,
+	}
+
+	if response.ID == "" {
+		response.ID = "chatcmpl-" + r.Header.Get("X-Request-ID")
+	}
+
+	response.Choices = make(
+		[]struct {
+			Index   int `json:"index"`
+			Message struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
+		},
+		1,
+	)
+
+	response.Choices[0].Index = 0
+	response.Choices[0].Message.Role = "assistant"
+	response.Choices[0].Message.Content = result.Content
+	response.Choices[0].FinishReason = "stop"
+
+	response.Usage.PromptTokens = result.InputTokens
+	response.Usage.CompletionTokens = result.OutputTokens
+	response.Usage.TotalTokens = result.InputTokens + result.OutputTokens
+
+	writeJSON(w, http.StatusOK, response)
+}
+
+func validateChatRequest(request chatCompletionRequest) error {
+	if request.Model == "" {
+		return errors.New("model is required")
+	}
+
+	if len(request.Messages) == 0 {
+		return errors.New("at least one message is required")
+	}
+
+	if request.MaxTokens < 0 {
+		return errors.New("max_tokens cannot be negative")
+	}
+
+	if request.Temperature < 0 || request.Temperature > 2 {
+		return errors.New("temperature must be between 0 and 2")
+	}
+
+	for _, message := range request.Messages {
+		switch message.Role {
+		case "system", "developer", "user", "assistant":
+		default:
+			return errors.New("message role must be system, developer, user or assistant")
+		}
+
+		if message.Content == "" {
+			return errors.New("message content cannot be empty")
+		}
+	}
+
+	return nil
+}
+
+func mapInferenceError(err error) (int, string, string, string) {
+	switch {
+	case errors.Is(err, provider.ErrInvalidRequest):
+		return http.StatusBadRequest,
+			"invalid_request_error",
+			"invalid_request",
+			"The inference request is invalid."
+
+	case errors.Is(err, model.ErrModelNotFound),
+		errors.Is(err, model.ErrModelDisabled):
+		return http.StatusNotFound,
+			"invalid_request_error",
+			"model_not_found",
+			"The requested model was not found or is disabled."
+
+	case errors.Is(err, provider.ErrTimeout),
+		errors.Is(err, context.DeadlineExceeded):
+		return http.StatusGatewayTimeout,
+			"server_error",
+			"provider_timeout",
+			"The inference provider timed out."
+
+	case errors.Is(err, provider.ErrUnavailable),
+		errors.Is(err, model.ErrProviderNotFound):
+		return http.StatusServiceUnavailable,
+			"server_error",
+			"provider_unavailable",
+			"The inference provider is currently unavailable."
+
+	case errors.Is(err, provider.ErrUnsupported):
+		return http.StatusNotImplemented,
+			"unsupported_operation",
+			"unsupported_capability",
+			"The requested inference capability is not supported."
+
+	default:
+		return http.StatusBadGateway,
+			"server_error",
+			"provider_error",
+			"The inference provider returned an error."
+	}
+}
+
+func writeAPIError(
+	w http.ResponseWriter,
+	status int,
+	errorType string,
+	code string,
+	message string,
+) {
+	response := apiError{}
+	response.Error.Message = message
+	response.Error.Type = errorType
+	response.Error.Code = code
+
+	writeJSON(w, status, response)
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
@@ -97,12 +367,10 @@ func (w *statusWriter) Write(data []byte) (int, error) {
 	return n, err
 }
 
-// Preserve compatibility with HTTP response controllers.
 func (w *statusWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
-// Preserve HTTP streaming support.
 func (w *statusWriter) Flush() {
 	if !w.wroteHeader {
 		w.WriteHeader(http.StatusOK)
