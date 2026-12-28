@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/SyedUmar95/inference-mesh/internal/provider"
 )
@@ -176,5 +177,81 @@ func TestStreamRejectsIncompleteUpstreamStream(t *testing.T) {
 
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("expected unexpected EOF, got %v", err)
+	}
+}
+
+func TestStreamCancelsUpstreamRequest(t *testing.T) {
+	started := make(chan struct{})
+	upstreamCanceled := make(chan struct{})
+
+	server := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				t.Error("response writer does not support flushing")
+				return
+			}
+
+			// Ensure the client receives the response headers.
+			flusher.Flush()
+			close(started)
+
+			// Simulate an upstream generation that remains active.
+			<-r.Context().Done()
+			close(upstreamCanceled)
+		},
+	))
+	defer server.Close()
+
+	client := newStreamingTestClient(server)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	result := make(chan error, 1)
+
+	go func() {
+		result <- client.Stream(
+			ctx,
+			provider.GenerateRequest{
+				Model: "gpt-5.4",
+				Messages: []provider.Message{
+					{Role: "user", Content: "Generate a long response"},
+				},
+			},
+			func(provider.StreamChunk) error {
+				return nil
+			},
+		)
+	}()
+
+	// Wait until the upstream SSE response is established.
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upstream streaming request did not start")
+	}
+
+	// Cancel the client request.
+	cancel()
+
+	// Verify that Stream returns promptly.
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stream did not return after cancellation")
+	}
+
+	// Verify cancellation reached the upstream HTTP handler.
+	select {
+	case <-upstreamCanceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upstream request was not cancelled")
 	}
 }
