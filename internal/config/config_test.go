@@ -9,6 +9,7 @@ func TestLoadDefaults(t *testing.T) {
 	t.Setenv("HTTP_PORT", "")
 	t.Setenv("IDLE_TIMEOUT_SECONDS", "")
 	t.Setenv("SHUTDOWN_TIMEOUT_SECONDS", "")
+	t.Setenv("INFERENCE_TIMEOUT_SECONDS", "")
 
 	cfg, err := Load()
 	if err != nil {
@@ -26,12 +27,19 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.ShutdownTimeout != 10*time.Second {
 		t.Errorf("expected shutdown timeout 10s, got %v", cfg.ShutdownTimeout)
 	}
+	if cfg.InferenceTimeout != 90*time.Second {
+		t.Errorf(
+			"expected inference timeout 90s, got %v",
+			cfg.InferenceTimeout,
+		)
+	}
 }
 
 func TestLoadCustomTimeouts(t *testing.T) {
 	t.Setenv("HTTP_PORT", "9090")
 	t.Setenv("IDLE_TIMEOUT_SECONDS", "120")
 	t.Setenv("SHUTDOWN_TIMEOUT_SECONDS", "30")
+	t.Setenv("INFERENCE_TIMEOUT_SECONDS", "45")
 
 	cfg, err := Load()
 	if err != nil {
@@ -49,6 +57,12 @@ func TestLoadCustomTimeouts(t *testing.T) {
 	if cfg.ShutdownTimeout != 30*time.Second {
 		t.Errorf("expected 30s, got %v", cfg.ShutdownTimeout)
 	}
+	if cfg.InferenceTimeout != 45*time.Second {
+		t.Errorf(
+			"expected inference timeout 45s, got %v",
+			cfg.InferenceTimeout,
+		)
+	}
 }
 
 func TestLoadRejectsInvalidTimeouts(t *testing.T) {
@@ -60,6 +74,9 @@ func TestLoadRejectsInvalidTimeouts(t *testing.T) {
 		{"invalid idle timeout", "IDLE_TIMEOUT_SECONDS", "abc"},
 		{"negative idle timeout", "IDLE_TIMEOUT_SECONDS", "-1"},
 		{"zero shutdown timeout", "SHUTDOWN_TIMEOUT_SECONDS", "0"},
+		{"invalid inference timeout", "INFERENCE_TIMEOUT_SECONDS", "abc"},
+		{"negative inference timeout", "INFERENCE_TIMEOUT_SECONDS", "-1"},
+		{"zero inference timeout", "INFERENCE_TIMEOUT_SECONDS", "0"},
 	}
 
 	for _, tt := range tests {

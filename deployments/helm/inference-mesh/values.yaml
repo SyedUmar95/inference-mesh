@@ -19,6 +19,7 @@ env:
   httpPort: "8080"
   idleTimeoutSeconds: "60"
   shutdownTimeoutSeconds: "10"
+  inferenceTimeoutSeconds: "90"
 
 probes:
   readiness:

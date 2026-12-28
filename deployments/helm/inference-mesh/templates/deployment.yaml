@@ -37,6 +37,8 @@ spec:
               value: {{ .Values.env.idleTimeoutSeconds | quote }}
             - name: SHUTDOWN_TIMEOUT_SECONDS
               value: {{ .Values.env.shutdownTimeoutSeconds | quote }}
+            - name: INFERENCE_TIMEOUT_SECONDS
+              value: {{ .Values.env.inferenceTimeoutSeconds | quote }}
           readinessProbe:
             httpGet:
               path: {{ .Values.probes.readiness.path }}

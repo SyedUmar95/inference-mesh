@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/SyedUmar95/inference-mesh/internal/provider"
 )
@@ -25,11 +24,9 @@ type Client struct {
 
 func New(apiKey string) *Client {
 	return &Client{
-		apiKey:  apiKey,
-		baseURL: defaultBaseURL,
-		httpClient: &http.Client{
-			Timeout: 120 * time.Second,
-		},
+		apiKey:       apiKey,
+		baseURL:      defaultBaseURL,
+		httpClient:   &http.Client{},
 		streamClient: &http.Client{},
 	}
 }
