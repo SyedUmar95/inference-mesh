@@ -17,9 +17,10 @@ import (
 const defaultBaseURL = "https://api.ai.kodekloud.com/v1"
 
 type Client struct {
-	apiKey     string
-	baseURL    string
-	httpClient *http.Client
+	apiKey       string
+	baseURL      string
+	httpClient   *http.Client
+	streamClient *http.Client
 }
 
 func New(apiKey string) *Client {
@@ -29,6 +30,7 @@ func New(apiKey string) *Client {
 		httpClient: &http.Client{
 			Timeout: 120 * time.Second,
 		},
+		streamClient: &http.Client{},
 	}
 }
 
