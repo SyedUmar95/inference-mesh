@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SyedUmar95/inference-mesh/internal/metrics"
 	"github.com/SyedUmar95/inference-mesh/internal/model"
 	"github.com/SyedUmar95/inference-mesh/internal/provider"
 	"github.com/SyedUmar95/inference-mesh/internal/router"
@@ -127,6 +128,17 @@ func newTestServerWithTimeout(
 ) http.Handler {
 	t.Helper()
 
+	handler, _ := newTestServerWithTimeoutAndMetrics(t, p, timeout)
+	return handler
+}
+
+func newTestServerWithTimeoutAndMetrics(
+	t *testing.T,
+	p provider.Provider,
+	timeout time.Duration,
+) (http.Handler, *metrics.Metrics) {
+	t.Helper()
+
 	registry := model.NewRegistry()
 
 	if err := registry.RegisterProvider(p); err != nil {
@@ -144,8 +156,11 @@ func newTestServerWithTimeout(
 
 	inferenceRouter := router.New(registry)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	gatewayMetrics := metrics.New()
 
-	return NewServer(logger, inferenceRouter, timeout)
+	handler := NewServer(logger, inferenceRouter, timeout, gatewayMetrics)
+
+	return handler, gatewayMetrics
 }
 
 func TestChatCompletionsInferenceTimeout(t *testing.T) {
@@ -154,7 +169,7 @@ func TestChatCompletionsInferenceTimeout(t *testing.T) {
 		result:  make(chan error, 1),
 	}
 
-	handler := newTestServerWithTimeout(
+	handler, gatewayMetrics := newTestServerWithTimeoutAndMetrics(
 		t,
 		mock,
 		50*time.Millisecond,
@@ -190,6 +205,80 @@ func TestChatCompletionsInferenceTimeout(t *testing.T) {
 	if err := <-mock.result; err != context.DeadlineExceeded {
 		t.Fatalf("expected deadline exceeded, got %v", err)
 	}
+	assertInferenceMetrics(
+		t,
+		gatewayMetrics,
+		"sync",
+		"timeout",
+		"1",
+		"1",
+	)
+}
+
+func TestHTTPMetrics(t *testing.T) {
+	mock := &fakeProvider{
+		response: provider.GenerateResponse{
+			ID:      "chatcmpl-test",
+			Model:   "kodekloud-gpt",
+			Content: "Hello",
+		},
+	}
+
+	handler, _ := newTestServerWithTimeoutAndMetrics(
+		t,
+		mock,
+		time.Minute,
+	)
+
+	// Generate one successful HTTP request.
+	request := httptest.NewRequest(
+		http.MethodGet,
+		"/healthz",
+		nil,
+	)
+
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d", recorder.Code)
+	}
+
+	// Scrape Prometheus metrics.
+	metricsRequest := httptest.NewRequest(
+		http.MethodGet,
+		"/metrics",
+		nil,
+	)
+
+	metricsRecorder := httptest.NewRecorder()
+	handler.ServeHTTP(metricsRecorder, metricsRequest)
+
+	if metricsRecorder.Code != http.StatusOK {
+		t.Fatalf(
+			"expected metrics status 200, got %d",
+			metricsRecorder.Code,
+		)
+	}
+
+	output := metricsRecorder.Body.String()
+
+	expectedMetrics := []string{
+		`inference_mesh_http_requests_total{method="GET",route="/healthz",status="200"} 1`,
+		`inference_mesh_http_request_duration_seconds_count{method="GET",route="/healthz"} 1`,
+		`inference_mesh_http_requests_in_flight 0`,
+	}
+
+	for _, expected := range expectedMetrics {
+		if !strings.Contains(output, expected) {
+			t.Errorf("metrics output missing %q", expected)
+		}
+	}
+
+	// The metrics endpoint must not instrument its own scrape.
+	if strings.Contains(output, `route="/metrics"`) {
+		t.Error("metrics endpoint should not instrument its own scrape")
+	}
 }
 
 func TestStreamingInferenceTimeoutBeforeFirstChunk(t *testing.T) {
@@ -198,7 +287,7 @@ func TestStreamingInferenceTimeoutBeforeFirstChunk(t *testing.T) {
 		result:  make(chan error, 1),
 	}
 
-	handler := newTestServerWithTimeout(
+	handler, gatewayMetrics := newTestServerWithTimeoutAndMetrics(
 		t,
 		mock,
 		50*time.Millisecond,
@@ -239,6 +328,14 @@ func TestStreamingInferenceTimeoutBeforeFirstChunk(t *testing.T) {
 	if err := <-mock.result; err != context.DeadlineExceeded {
 		t.Fatalf("expected deadline exceeded, got %v", err)
 	}
+	assertInferenceMetrics(
+		t,
+		gatewayMetrics,
+		"stream",
+		"timeout",
+		"1",
+		"1",
+	)
 }
 
 func TestStreamingInferenceTimeoutAfterFirstChunk(t *testing.T) {
@@ -248,7 +345,7 @@ func TestStreamingInferenceTimeoutAfterFirstChunk(t *testing.T) {
 		firstChunk: true,
 	}
 
-	handler := newTestServerWithTimeout(
+	handler, gatewayMetrics := newTestServerWithTimeoutAndMetrics(
 		t,
 		mock,
 		50*time.Millisecond,
@@ -291,6 +388,14 @@ func TestStreamingInferenceTimeoutAfterFirstChunk(t *testing.T) {
 	if err := <-mock.result; err != context.DeadlineExceeded {
 		t.Fatalf("expected deadline exceeded, got %v", err)
 	}
+	assertInferenceMetrics(
+		t,
+		gatewayMetrics,
+		"stream",
+		"timeout",
+		"1",
+		"1",
+	)
 }
 
 func TestChatCompletionsClientCancellation(t *testing.T) {
@@ -299,7 +404,7 @@ func TestChatCompletionsClientCancellation(t *testing.T) {
 		result:  make(chan error, 1),
 	}
 
-	handler := newTestServerWithTimeout(
+	handler, gatewayMetrics := newTestServerWithTimeoutAndMetrics(
 		t,
 		mock,
 		time.Minute,
@@ -340,6 +445,14 @@ func TestChatCompletionsClientCancellation(t *testing.T) {
 	if err := <-mock.result; err != context.Canceled {
 		t.Fatalf("expected context canceled, got %v", err)
 	}
+	assertInferenceMetrics(
+		t,
+		gatewayMetrics,
+		"sync",
+		"cancelled",
+		"1",
+		"",
+	)
 }
 
 func TestChatCompletions(t *testing.T) {
@@ -479,7 +592,11 @@ func TestChatCompletionsStreaming(t *testing.T) {
 		},
 	}
 
-	handler := newTestServer(t, mock)
+	handler, gatewayMetrics := newTestServerWithTimeoutAndMetrics(
+		t,
+		mock,
+		time.Minute,
+	)
 
 	body := `{
 		"model": "kodekloud-gpt",
@@ -537,6 +654,15 @@ func TestChatCompletionsStreaming(t *testing.T) {
 			mock.request.Model,
 		)
 	}
+
+	assertInferenceMetrics(
+		t,
+		gatewayMetrics,
+		"stream",
+		"success",
+		"1",
+		"",
+	)
 }
 
 func TestChatCompletionsStreamingProviderErrorBeforeFirstChunk(t *testing.T) {
@@ -544,7 +670,11 @@ func TestChatCompletionsStreamingProviderErrorBeforeFirstChunk(t *testing.T) {
 		streamErr: provider.ErrUnavailable,
 	}
 
-	handler := newTestServer(t, mock)
+	handler, gatewayMetrics := newTestServerWithTimeoutAndMetrics(
+		t,
+		mock,
+		time.Minute,
+	)
 
 	body := `{
 		"model": "kodekloud-gpt",
@@ -578,6 +708,15 @@ func TestChatCompletionsStreamingProviderErrorBeforeFirstChunk(t *testing.T) {
 	if got := recorder.Header().Get("Content-Type"); got != "application/json" {
 		t.Fatalf("expected JSON error response, got %s", got)
 	}
+
+	assertInferenceMetrics(
+		t,
+		gatewayMetrics,
+		"stream",
+		"error",
+		"1",
+		"",
+	)
 }
 
 func TestMapInferenceError(t *testing.T) {
@@ -612,5 +751,46 @@ func TestMapInferenceError(t *testing.T) {
 				t.Errorf("expected code %q, got %q", tt.wantCode, code)
 			}
 		})
+	}
+}
+
+func assertInferenceMetrics(
+	t *testing.T,
+	gatewayMetrics *metrics.Metrics,
+	mode string,
+	status string,
+	expectedRequests string,
+	expectedTimeouts string,
+) {
+	t.Helper()
+
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+
+	gatewayMetrics.Handler().ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("expected metrics status 200, got %d", recorder.Code)
+	}
+
+	output := recorder.Body.String()
+
+	expected := []string{
+		`inference_mesh_inference_requests_total{mode="` + mode + `",status="` + status + `"} ` + expectedRequests,
+		`inference_mesh_inference_request_duration_seconds_count{mode="` + mode + `"} ` + expectedRequests,
+		`inference_mesh_inference_requests_in_flight 0`,
+	}
+
+	if expectedTimeouts != "" {
+		expected = append(
+			expected,
+			`inference_mesh_inference_timeouts_total{mode="`+mode+`"} `+expectedTimeouts,
+		)
+	}
+
+	for _, metric := range expected {
+		if !strings.Contains(output, metric) {
+			t.Errorf("metrics output missing %q", metric)
+		}
 	}
 }
