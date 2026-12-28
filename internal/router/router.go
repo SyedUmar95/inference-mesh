@@ -54,3 +54,44 @@ func (r *Router) Generate(
 
 	return response, nil
 }
+
+func (r *Router) Stream(
+	ctx context.Context,
+	request provider.GenerateRequest,
+	handler provider.StreamHandler,
+) error {
+	if request.Model == "" || len(request.Messages) == 0 || handler == nil {
+		return provider.ErrInvalidRequest
+	}
+
+	definition, selectedProvider, err := r.registry.Resolve(request.Model)
+	if err != nil {
+		return fmt.Errorf(
+			"resolve model %q: %w",
+			request.Model,
+			err,
+		)
+	}
+
+	streamingProvider, ok := selectedProvider.(provider.StreamingProvider)
+	if !ok {
+		return fmt.Errorf(
+			"provider %q does not support streaming: %w",
+			selectedProvider.Name(),
+			provider.ErrUnsupported,
+		)
+	}
+
+	providerRequest := request
+	providerRequest.Model = definition.ProviderModelID
+
+	if err := streamingProvider.Stream(ctx, providerRequest, handler); err != nil {
+		return fmt.Errorf(
+			"provider %q streaming failed: %w",
+			selectedProvider.Name(),
+			err,
+		)
+	}
+
+	return nil
+}

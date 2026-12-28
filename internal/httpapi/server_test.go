@@ -16,9 +16,11 @@ import (
 )
 
 type fakeProvider struct {
-	request  provider.GenerateRequest
-	response provider.GenerateResponse
-	err      error
+	request      provider.GenerateRequest
+	response     provider.GenerateResponse
+	err          error
+	streamChunks []string
+	streamErr    error
 }
 
 func (f *fakeProvider) Name() string {
@@ -40,6 +42,32 @@ func (f *fakeProvider) Generate(
 	}
 
 	return f.response, nil
+}
+
+func (f *fakeProvider) Stream(
+	ctx context.Context,
+	request provider.GenerateRequest,
+	handler provider.StreamHandler,
+) error {
+	f.request = request
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	for _, content := range f.streamChunks {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		if err := handler(provider.StreamChunk{
+			Content: content,
+		}); err != nil {
+			return err
+		}
+	}
+
+	return f.streamErr
 }
 
 func newTestServer(t *testing.T, p provider.Provider) http.Handler {
@@ -195,8 +223,79 @@ func TestChatCompletionsUnknownModel(t *testing.T) {
 	}
 }
 
-func TestChatCompletionsRejectsStreamingForNow(t *testing.T) {
-	mock := &fakeProvider{}
+func TestChatCompletionsStreaming(t *testing.T) {
+	mock := &fakeProvider{
+		streamChunks: []string{
+			"Hello ",
+			"from ",
+			"InferenceMesh!",
+		},
+	}
+
+	handler := newTestServer(t, mock)
+
+	body := `{
+		"model": "kodekloud-gpt",
+		"messages": [
+			{
+				"role": "user",
+				"content": "Say hello"
+			}
+		],
+		"stream": true
+	}`
+
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/v1/chat/completions",
+		strings.NewReader(body),
+	)
+
+	recorder := httptest.NewRecorder()
+
+	handler.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf(
+			"expected status 200, got %d: %s",
+			recorder.Code,
+			recorder.Body.String(),
+		)
+	}
+
+	if got := recorder.Header().Get("Content-Type"); got != "text/event-stream" {
+		t.Fatalf("unexpected content type: %s", got)
+	}
+
+	responseBody := recorder.Body.String()
+
+	expectedContent := []string{
+		`"role":"assistant"`,
+		`"content":"Hello "`,
+		`"content":"from "`,
+		`"content":"InferenceMesh!"`,
+		`"finish_reason":"stop"`,
+		"data: [DONE]",
+	}
+
+	for _, expected := range expectedContent {
+		if !strings.Contains(responseBody, expected) {
+			t.Errorf("stream response missing %q", expected)
+		}
+	}
+
+	if mock.request.Model != "gpt-5.4" {
+		t.Errorf(
+			"expected provider model gpt-5.4, got %s",
+			mock.request.Model,
+		)
+	}
+}
+
+func TestChatCompletionsStreamingProviderErrorBeforeFirstChunk(t *testing.T) {
+	mock := &fakeProvider{
+		streamErr: provider.ErrUnavailable,
+	}
 
 	handler := newTestServer(t, mock)
 
@@ -221,10 +320,50 @@ func TestChatCompletionsRejectsStreamingForNow(t *testing.T) {
 
 	handler.ServeHTTP(recorder, request)
 
-	if recorder.Code != http.StatusNotImplemented {
+	if recorder.Code != http.StatusServiceUnavailable {
 		t.Fatalf(
-			"expected 501, got %d",
+			"expected status 503, got %d: %s",
 			recorder.Code,
+			recorder.Body.String(),
 		)
+	}
+
+	if got := recorder.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("expected JSON error response, got %s", got)
+	}
+}
+
+func TestMapInferenceError(t *testing.T) {
+	tests := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantCode   string
+	}{
+		{
+			name:       "provider authentication",
+			err:        provider.ErrProviderAuthentication,
+			wantStatus: http.StatusBadGateway,
+			wantCode:   "provider_authentication_failed",
+		},
+		{
+			name:       "provider rate limited",
+			err:        provider.ErrRateLimited,
+			wantStatus: http.StatusTooManyRequests,
+			wantCode:   "provider_rate_limited",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			status, _, code, _ := mapInferenceError(tt.err)
+
+			if status != tt.wantStatus {
+				t.Errorf("expected status %d, got %d", tt.wantStatus, status)
+			}
+			if code != tt.wantCode {
+				t.Errorf("expected code %q, got %q", tt.wantCode, code)
+			}
+		})
 	}
 }
