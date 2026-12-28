@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,23 +15,28 @@ import (
 	"github.com/SyedUmar95/inference-mesh/internal/model"
 	"github.com/SyedUmar95/inference-mesh/internal/provider"
 	"github.com/SyedUmar95/inference-mesh/internal/router"
+
+	appmetrics "github.com/SyedUmar95/inference-mesh/internal/metrics"
 )
 
 type Server struct {
 	logger           *slog.Logger
 	inferenceRouter  *router.Router
 	inferenceTimeout time.Duration
+	metrics          *appmetrics.Metrics
 }
 
 func NewServer(
 	logger *slog.Logger,
 	inferenceRouter *router.Router,
 	inferenceTimeout time.Duration,
+	metrics *appmetrics.Metrics,
 ) http.Handler {
 	s := &Server{
 		logger:           logger,
 		inferenceRouter:  inferenceRouter,
 		inferenceTimeout: inferenceTimeout,
+		metrics:          metrics,
 	}
 
 	mux := http.NewServeMux()
@@ -38,6 +44,7 @@ func NewServer(
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("GET /readyz", s.ready)
 	mux.HandleFunc("POST /v1/chat/completions", s.chatCompletions)
+	mux.Handle("GET /metrics", metrics.Handler())
 
 	return s.requestID(s.logging(mux))
 }
@@ -199,11 +206,35 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	generateRequest := generateRequestFromChatRequest(request)
 
+	inferenceStart := time.Now()
+	inferenceStatus := "success"
+
+	s.metrics.InferenceRequestsInFlight.Inc()
+
+	defer func() {
+		s.observeInference(
+			"sync",
+			inferenceStatus,
+			inferenceStart,
+		)
+	}()
+
 	result, err := s.inferenceRouter.Generate(
 		inferenceCtx,
 		generateRequest,
 	)
 	if err != nil {
+		switch {
+		case errors.Is(err, context.DeadlineExceeded),
+			errors.Is(err, provider.ErrTimeout):
+			inferenceStatus = "timeout"
+
+		case errors.Is(err, context.Canceled):
+			inferenceStatus = "cancelled"
+
+		default:
+			inferenceStatus = "error"
+		}
 		if errors.Is(err, context.Canceled) {
 			return
 		}
@@ -393,6 +424,15 @@ func (s *Server) requestID(next http.Handler) http.Handler {
 func (s *Server) logging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
+		route := routeLabel(r)
+
+		// Do not instrument the Prometheus scrape itself.
+		trackMetrics := route != "/metrics"
+
+		if trackMetrics {
+			s.metrics.HTTPRequestsInFlight.Inc()
+			defer s.metrics.HTTPRequestsInFlight.Dec()
+		}
 
 		recorder := &statusWriter{
 			ResponseWriter: w,
@@ -401,15 +441,50 @@ func (s *Server) logging(next http.Handler) http.Handler {
 
 		next.ServeHTTP(recorder, r)
 
+		duration := time.Since(start)
+
+		if trackMetrics {
+			s.metrics.HTTPRequestsTotal.WithLabelValues(
+				r.Method,
+				route,
+				strconv.Itoa(recorder.status),
+			).Inc()
+
+			s.metrics.HTTPRequestDuration.WithLabelValues(
+				r.Method,
+				route,
+			).Observe(duration.Seconds())
+		}
+
 		s.logger.Info("http request",
 			"request_id", r.Header.Get("X-Request-ID"),
 			"method", r.Method,
 			"path", r.URL.Path,
 			"status", recorder.status,
 			"bytes_written", recorder.bytesWritten,
-			"duration_ms", time.Since(start).Milliseconds(),
+			"duration_ms", duration.Milliseconds(),
 		)
 	})
+}
+
+func routeLabel(r *http.Request) string {
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/healthz":
+		return "/healthz"
+
+	case r.Method == http.MethodGet && r.URL.Path == "/readyz":
+		return "/readyz"
+
+	case r.Method == http.MethodGet && r.URL.Path == "/metrics":
+		return "/metrics"
+
+	case r.Method == http.MethodPost &&
+		r.URL.Path == "/v1/chat/completions":
+		return "/v1/chat/completions"
+
+	default:
+		return "unmatched"
+	}
 }
 
 type statusWriter struct {
@@ -476,6 +551,18 @@ func (s *Server) streamChatCompletions(
 		)
 		return
 	}
+	inferenceStart := time.Now()
+	inferenceStatus := "success"
+
+	s.metrics.InferenceRequestsInFlight.Inc()
+
+	defer func() {
+		s.observeInference(
+			"stream",
+			inferenceStatus,
+			inferenceStart,
+		)
+	}()
 
 	requestID := r.Header.Get("X-Request-ID")
 	completionID := "chatcmpl-" + requestID
@@ -559,13 +646,24 @@ func (s *Server) streamChatCompletions(
 	)
 
 	if err != nil {
-		if errors.Is(err, context.Canceled) ||
-			errors.Is(r.Context().Err(), context.Canceled) {
-			return
+		switch {
+		case errors.Is(err, context.DeadlineExceeded),
+			errors.Is(err, provider.ErrTimeout):
+			inferenceStatus = "timeout"
+
+		case errors.Is(err, context.Canceled),
+			errors.Is(r.Context().Err(), context.Canceled):
+			inferenceStatus = "cancelled"
+
+		default:
+			inferenceStatus = "error"
 		}
 
 		// A failed client connection cannot receive another event.
 		if writeErr != nil {
+			if errors.Is(r.Context().Err(), context.Canceled) {
+				inferenceStatus = "cancelled"
+			}
 			return
 		}
 
@@ -613,6 +711,10 @@ func (s *Server) streamChatCompletions(
 		)
 
 		if err := writeChunk(roleChunk); err != nil {
+			inferenceStatus = "error"
+			if errors.Is(r.Context().Err(), context.Canceled) {
+				inferenceStatus = "cancelled"
+			}
 			return
 		}
 	}
@@ -629,9 +731,42 @@ func (s *Server) streamChatCompletions(
 	)
 
 	if err := writeChunk(finishChunk); err != nil {
+		inferenceStatus = "error"
+		if errors.Is(r.Context().Err(), context.Canceled) {
+			inferenceStatus = "cancelled"
+		}
 		return
 	}
 
-	_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	if _, err := w.Write([]byte("data: [DONE]\n\n")); err != nil {
+		inferenceStatus = "error"
+		if errors.Is(r.Context().Err(), context.Canceled) {
+			inferenceStatus = "cancelled"
+		}
+		return
+	}
+
 	flusher.Flush()
+}
+
+func (s *Server) observeInference(
+	mode string,
+	status string,
+	start time.Time,
+) {
+	s.metrics.InferenceRequestsInFlight.Dec()
+
+	s.metrics.InferenceRequestDuration.
+		WithLabelValues(mode).
+		Observe(time.Since(start).Seconds())
+
+	s.metrics.InferenceRequestsTotal.
+		WithLabelValues(mode, status).
+		Inc()
+
+	if status == "timeout" {
+		s.metrics.InferenceTimeoutsTotal.
+			WithLabelValues(mode).
+			Inc()
+	}
 }

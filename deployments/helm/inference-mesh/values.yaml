@@ -63,3 +63,8 @@ terminationGracePeriodSeconds: 20
 pdb:
   enabled: true
   minAvailable: 1
+
+metrics:
+  enabled: true
+  path: /metrics
+  port: 8080

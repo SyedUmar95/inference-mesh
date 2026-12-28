@@ -11,6 +11,7 @@ import (
 
 	"github.com/SyedUmar95/inference-mesh/internal/config"
 	"github.com/SyedUmar95/inference-mesh/internal/httpapi"
+	"github.com/SyedUmar95/inference-mesh/internal/metrics"
 	"github.com/SyedUmar95/inference-mesh/internal/model"
 	"github.com/SyedUmar95/inference-mesh/internal/provider/kodekloud"
 	"github.com/SyedUmar95/inference-mesh/internal/router"
@@ -54,6 +55,8 @@ func main() {
 		os.Exit(1)
 	}
 
+	gatewayMetrics := metrics.New()
+
 	inferenceRouter := router.New(registry)
 
 	server := &http.Server{
@@ -62,6 +65,7 @@ func main() {
 			logger,
 			inferenceRouter,
 			cfg.InferenceTimeout,
+			gatewayMetrics,
 		),
 		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
 		IdleTimeout:       cfg.IdleTimeout,
