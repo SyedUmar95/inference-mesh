@@ -75,6 +75,56 @@ type apiError struct {
 	} `json:"error"`
 }
 
+type chatCompletionChunk struct {
+	ID      string `json:"id"`
+	Object  string `json:"object"`
+	Created int64  `json:"created"`
+	Model   string `json:"model"`
+	Choices []struct {
+		Index int `json:"index"`
+		Delta struct {
+			Role    string `json:"role,omitempty"`
+			Content string `json:"content,omitempty"`
+		} `json:"delta"`
+		FinishReason *string `json:"finish_reason"`
+	} `json:"choices"`
+}
+
+func newChatCompletionChunk(
+	id string,
+	created int64,
+	model string,
+	role string,
+	content string,
+	finishReason *string,
+) chatCompletionChunk {
+	chunk := chatCompletionChunk{
+		ID:      id,
+		Object:  "chat.completion.chunk",
+		Created: created,
+		Model:   model,
+	}
+
+	chunk.Choices = make(
+		[]struct {
+			Index int `json:"index"`
+			Delta struct {
+				Role    string `json:"role,omitempty"`
+				Content string `json:"content,omitempty"`
+			} `json:"delta"`
+			FinishReason *string `json:"finish_reason"`
+		},
+		1,
+	)
+
+	chunk.Choices[0].Index = 0
+	chunk.Choices[0].Delta.Role = role
+	chunk.Choices[0].Delta.Content = content
+	chunk.Choices[0].FinishReason = finishReason
+
+	return chunk
+}
+
 func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 
@@ -129,22 +179,11 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if request.Stream {
-		writeAPIError(
-			w,
-			http.StatusNotImplemented,
-			"unsupported_operation",
-			"streaming_not_supported",
-			"Streaming is not supported yet.",
-		)
+		s.streamChatCompletions(w, r, generateRequestFromChatRequest(request))
 		return
 	}
 
-	generateRequest := provider.GenerateRequest{
-		Model:       request.Model,
-		Messages:    request.Messages,
-		MaxTokens:   request.MaxTokens,
-		Temperature: request.Temperature,
-	}
+	generateRequest := generateRequestFromChatRequest(request)
 
 	result, err := s.inferenceRouter.Generate(
 		r.Context(),
@@ -202,6 +241,17 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	response.Usage.TotalTokens = result.InputTokens + result.OutputTokens
 
 	writeJSON(w, http.StatusOK, response)
+}
+
+func generateRequestFromChatRequest(
+	request chatCompletionRequest,
+) provider.GenerateRequest {
+	return provider.GenerateRequest{
+		Model:       request.Model,
+		Messages:    request.Messages,
+		MaxTokens:   request.MaxTokens,
+		Temperature: request.Temperature,
+	}
 }
 
 func validateChatRequest(request chatCompletionRequest) error {
@@ -385,4 +435,180 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(data)
+}
+
+func (s *Server) streamChatCompletions(
+	w http.ResponseWriter,
+	r *http.Request,
+	request provider.GenerateRequest,
+) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeAPIError(
+			w,
+			http.StatusInternalServerError,
+			"server_error",
+			"streaming_unavailable",
+			"HTTP streaming is unavailable.",
+		)
+		return
+	}
+
+	requestID := r.Header.Get("X-Request-ID")
+	completionID := "chatcmpl-" + requestID
+	created := time.Now().Unix()
+
+	started := false
+	var writeErr error
+
+	writeChunk := func(chunk chatCompletionChunk) error {
+		if !started {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("Connection", "keep-alive")
+			w.Header().Set("X-Accel-Buffering", "no")
+			w.WriteHeader(http.StatusOK)
+			started = true
+		}
+
+		payload, err := json.Marshal(chunk)
+		if err != nil {
+			return err
+		}
+
+		if _, err := w.Write([]byte("data: ")); err != nil {
+			return err
+		}
+
+		if _, err := w.Write(payload); err != nil {
+			return err
+		}
+
+		if _, err := w.Write([]byte("\n\n")); err != nil {
+			return err
+		}
+
+		flusher.Flush()
+		return nil
+	}
+
+	// Send the assistant role with the first content chunk.
+	err := s.inferenceRouter.Stream(
+		r.Context(),
+		request,
+		func(content provider.StreamChunk) error {
+			if err := r.Context().Err(); err != nil {
+				return err
+			}
+
+			if !started {
+				roleChunk := newChatCompletionChunk(
+					completionID,
+					created,
+					request.Model,
+					"assistant",
+					"",
+					nil,
+				)
+
+				if err := writeChunk(roleChunk); err != nil {
+					writeErr = err
+					return err
+				}
+			}
+
+			contentChunk := newChatCompletionChunk(
+				completionID,
+				created,
+				request.Model,
+				"",
+				content.Content,
+				nil,
+			)
+
+			if err := writeChunk(contentChunk); err != nil {
+				writeErr = err
+				return err
+			}
+
+			return nil
+		},
+	)
+
+	if err != nil {
+		if errors.Is(err, context.Canceled) ||
+			errors.Is(r.Context().Err(), context.Canceled) {
+			return
+		}
+
+		// A failed client connection cannot receive another event.
+		if writeErr != nil {
+			return
+		}
+
+		status, errorType, code, message := mapInferenceError(err)
+
+		s.logger.Error(
+			"streaming inference request failed",
+			"request_id", requestID,
+			"model", request.Model,
+			"status", status,
+			"internal_error", err.Error(),
+		)
+
+		if !started {
+			writeAPIError(w, status, errorType, code, message)
+			return
+		}
+
+		// HTTP headers are already committed. Report the failure as SSE.
+		response := apiError{}
+		response.Error.Message = message
+		response.Error.Type = errorType
+		response.Error.Code = code
+
+		payload, marshalErr := json.Marshal(response)
+		if marshalErr == nil {
+			_, _ = w.Write([]byte("data: "))
+			_, _ = w.Write(payload)
+			_, _ = w.Write([]byte("\n\n"))
+			flusher.Flush()
+		}
+
+		return
+	}
+
+	// Empty successful streams still need the assistant role.
+	if !started {
+		roleChunk := newChatCompletionChunk(
+			completionID,
+			created,
+			request.Model,
+			"assistant",
+			"",
+			nil,
+		)
+
+		if err := writeChunk(roleChunk); err != nil {
+			return
+		}
+	}
+
+	finishReason := "stop"
+
+	finishChunk := newChatCompletionChunk(
+		completionID,
+		created,
+		request.Model,
+		"",
+		"",
+		&finishReason,
+	)
+
+	if err := writeChunk(finishChunk); err != nil {
+		return
+	}
+
+	_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	flusher.Flush()
 }
