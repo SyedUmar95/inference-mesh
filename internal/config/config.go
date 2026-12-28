@@ -12,6 +12,7 @@ type Config struct {
 	ReadHeaderTimeout time.Duration
 	IdleTimeout       time.Duration
 	ShutdownTimeout   time.Duration
+	InferenceTimeout  time.Duration
 }
 
 func Load() (Config, error) {
@@ -31,11 +32,19 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	inferenceTimeout, err := getDurationEnv(
+		"INFERENCE_TIMEOUT_SECONDS", 90,
+	)
+	if err != nil {
+		return Config{}, err
+	}
+
 	return Config{
 		HTTPPort:          port,
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       idleTimeout,
 		ShutdownTimeout:   shutdownTimeout,
+		InferenceTimeout:  inferenceTimeout,
 	}, nil
 }
 
