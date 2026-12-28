@@ -1,4 +1,4 @@
-# InferenceMesh
+# InferenceMesh - Kubernetes-Native AI Inference Gateway
 
 **A Go-based AI inference gateway and control-plane prototype** designed to provide a unified interface for AI model inference, provider abstraction, request lifecycle management, streaming responses, and operational observability.
 
