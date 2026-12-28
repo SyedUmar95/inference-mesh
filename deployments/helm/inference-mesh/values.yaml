@@ -68,3 +68,7 @@ metrics:
   enabled: true
   path: /metrics
   port: 8080
+
+secrets:
+  existingSecret: inference-mesh-secrets
+  kodekloudApiKey: KODEKLOUD_API_KEY
