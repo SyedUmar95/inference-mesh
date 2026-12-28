@@ -120,30 +120,7 @@ func (c *Client) Generate(
 	defer httpResponse.Body.Close()
 
 	if httpResponse.StatusCode < 200 || httpResponse.StatusCode >= 300 {
-		responseBody, _ := io.ReadAll(
-			io.LimitReader(httpResponse.Body, 8*1024),
-		)
-
-		switch httpResponse.StatusCode {
-		case http.StatusUnauthorized, http.StatusForbidden:
-			return provider.GenerateResponse{}, fmt.Errorf(
-				"KodeKloud authentication failed: HTTP %d",
-				httpResponse.StatusCode,
-			)
-
-		case http.StatusTooManyRequests:
-			return provider.GenerateResponse{}, fmt.Errorf(
-				"KodeKloud rate limit exceeded: HTTP %d",
-				httpResponse.StatusCode,
-			)
-
-		default:
-			return provider.GenerateResponse{}, fmt.Errorf(
-				"KodeKloud request failed: HTTP %d: %s",
-				httpResponse.StatusCode,
-				strings.TrimSpace(string(responseBody)),
-			)
-		}
+		return provider.GenerateResponse{}, classifyHTTPError(httpResponse.StatusCode)
 	}
 
 	var result chatCompletionResponse
@@ -172,3 +149,33 @@ func (c *Client) Generate(
 }
 
 var _ provider.Provider = (*Client)(nil)
+
+func classifyHTTPError(statusCode int) error {
+	switch statusCode {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return fmt.Errorf(
+			"%w: KodeKloud authentication failed",
+			provider.ErrProviderAuthentication,
+		)
+
+	case http.StatusTooManyRequests:
+		return fmt.Errorf(
+			"%w: KodeKloud rate limit exceeded",
+			provider.ErrRateLimited,
+		)
+
+	default:
+		if statusCode >= 500 {
+			return fmt.Errorf(
+				"%w: KodeKloud returned HTTP %d",
+				provider.ErrUnavailable,
+				statusCode,
+			)
+		}
+
+		return fmt.Errorf(
+			"KodeKloud rejected request: HTTP %d",
+			statusCode,
+		)
+	}
+}

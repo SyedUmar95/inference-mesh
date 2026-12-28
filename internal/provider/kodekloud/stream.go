@@ -76,17 +76,7 @@ func (c *Client) Stream(
 	defer httpResponse.Body.Close()
 
 	if httpResponse.StatusCode < 200 || httpResponse.StatusCode >= 300 {
-		switch httpResponse.StatusCode {
-		case http.StatusUnauthorized, http.StatusForbidden:
-			return fmt.Errorf("KodeKloud authentication failed: HTTP %d", httpResponse.StatusCode)
-		case http.StatusTooManyRequests:
-			return fmt.Errorf("KodeKloud rate limit exceeded: HTTP %d", httpResponse.StatusCode)
-		default:
-			if httpResponse.StatusCode >= 500 {
-				return fmt.Errorf("%w: KodeKloud returned HTTP %d", provider.ErrUnavailable, httpResponse.StatusCode)
-			}
-			return fmt.Errorf("KodeKloud rejected streaming request: HTTP %d", httpResponse.StatusCode)
-		}
+		return classifyHTTPError(httpResponse.StatusCode)
 	}
 
 	return readSSEStream(ctx, httpResponse.Body, handler)

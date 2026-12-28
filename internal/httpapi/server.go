@@ -321,6 +321,14 @@ func mapInferenceError(err error) (int, string, string, string) {
 			"unsupported_capability",
 			"The requested inference capability is not supported."
 
+	case errors.Is(err, provider.ErrProviderAuthentication):
+		return http.StatusBadGateway, "server_error", "provider_authentication_failed",
+			"The inference provider could not authenticate the gateway."
+
+	case errors.Is(err, provider.ErrRateLimited):
+		return http.StatusTooManyRequests, "rate_limit_error", "provider_rate_limited",
+			"The inference provider is temporarily rate limited."
+
 	default:
 		return http.StatusBadGateway,
 			"server_error",

@@ -332,3 +332,38 @@ func TestChatCompletionsStreamingProviderErrorBeforeFirstChunk(t *testing.T) {
 		t.Fatalf("expected JSON error response, got %s", got)
 	}
 }
+
+func TestMapInferenceError(t *testing.T) {
+	tests := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantCode   string
+	}{
+		{
+			name:       "provider authentication",
+			err:        provider.ErrProviderAuthentication,
+			wantStatus: http.StatusBadGateway,
+			wantCode:   "provider_authentication_failed",
+		},
+		{
+			name:       "provider rate limited",
+			err:        provider.ErrRateLimited,
+			wantStatus: http.StatusTooManyRequests,
+			wantCode:   "provider_rate_limited",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			status, _, code, _ := mapInferenceError(tt.err)
+
+			if status != tt.wantStatus {
+				t.Errorf("expected status %d, got %d", tt.wantStatus, status)
+			}
+			if code != tt.wantCode {
+				t.Errorf("expected code %q, got %q", tt.wantCode, code)
+			}
+		})
+	}
+}
