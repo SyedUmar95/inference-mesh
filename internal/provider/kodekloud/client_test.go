@@ -3,6 +3,7 @@ package kodekloud
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -84,5 +85,29 @@ func TestGenerate(t *testing.T) {
 
 	if response.InputTokens != 15 || response.OutputTokens != 8 {
 		t.Error("unexpected token usage")
+	}
+}
+
+func TestClassifyHTTPError(t *testing.T) {
+	tests := []struct {
+		name       string
+		statusCode int
+		want       error
+	}{
+		{"unauthorized", http.StatusUnauthorized, provider.ErrProviderAuthentication},
+		{"forbidden", http.StatusForbidden, provider.ErrProviderAuthentication},
+		{"rate limited", http.StatusTooManyRequests, provider.ErrRateLimited},
+		{"server error", http.StatusInternalServerError, provider.ErrUnavailable},
+		{"bad gateway", http.StatusBadGateway, provider.ErrUnavailable},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := classifyHTTPError(tt.statusCode)
+
+			if !errors.Is(err, tt.want) {
+				t.Fatalf("expected %v, got %v", tt.want, err)
+			}
+		})
 	}
 }
