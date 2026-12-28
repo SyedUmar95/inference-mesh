@@ -11,6 +11,9 @@ import (
 
 	"github.com/SyedUmar95/inference-mesh/internal/config"
 	"github.com/SyedUmar95/inference-mesh/internal/httpapi"
+	"github.com/SyedUmar95/inference-mesh/internal/model"
+	"github.com/SyedUmar95/inference-mesh/internal/provider/kodekloud"
+	"github.com/SyedUmar95/inference-mesh/internal/router"
 )
 
 func main() {
@@ -19,13 +22,43 @@ func main() {
 
 	cfg, err := config.Load()
 	if err != nil {
-		slog.Error("configuration error", "error", err)
+		logger.Error("configuration error", "error", err)
 		os.Exit(1)
 	}
 
+	apiKey := os.Getenv("KODEKLOUD_API_KEY")
+	if apiKey == "" {
+		logger.Error("configuration error", "error", "KODEKLOUD_API_KEY is required")
+		os.Exit(1)
+	}
+
+	registry := model.NewRegistry()
+
+	kodekloudClient := kodekloud.New(apiKey)
+
+	if err := registry.RegisterProvider(kodekloudClient); err != nil {
+		logger.Error("provider registration failed", "error", err)
+		os.Exit(1)
+	}
+
+	if err := registry.RegisterModel(model.Definition{
+		ID:              "kodekloud-gpt",
+		ProviderName:    "kodekloud",
+		ProviderModelID: "gpt-5.4",
+		Capabilities: []model.Capability{
+			model.CapabilityChat,
+		},
+		Enabled: true,
+	}); err != nil {
+		logger.Error("model registration failed", "error", err)
+		os.Exit(1)
+	}
+
+	inferenceRouter := router.New(registry)
+
 	server := &http.Server{
 		Addr:              ":" + cfg.HTTPPort,
-		Handler:           httpapi.NewServer(logger),
+		Handler:           httpapi.NewServer(logger, inferenceRouter),
 		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
 		IdleTimeout:       cfg.IdleTimeout,
 	}
@@ -38,7 +71,7 @@ func main() {
 	defer stop()
 
 	go func() {
-		logger.Info("starting inference gateway", "port", 8080)
+		logger.Info("starting inference gateway", "port", cfg.HTTPPort)
 
 		if err := server.ListenAndServe(); err != nil &&
 			!errors.Is(err, http.ErrServerClosed) {
